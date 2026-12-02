@@ -6,20 +6,21 @@ The FastAPI app is mounted as an ASGI application.
 
 from __future__ import annotations
 
-import json
+import base64
 import hashlib
+import hmac
+import json
 import logging
 import os
 import re
 import sys
 import time
-import uuid
 import urllib.error as _urlerror
 import urllib.parse as _urlparse
 import urllib.request as _urllib
+import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import Dict, List
+from datetime import UTC, datetime, timedelta
 
 # Vercel adds <project-root>/api to sys.path.  Add <project-root> so we can
 # import from services/api/app.
@@ -27,16 +28,29 @@ project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from fastapi import FastAPI, Header, HTTPException, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from pathlib import Path as FilePath
-from pydantic import BaseModel, Field
+# Imports below intentionally follow the sys.path fix above: on Vercel the
+# project root is only importable after the insertion, so these cannot move
+# to the top of the file.
+from pathlib import Path as FilePath  # noqa: E402
+
+from fastapi import FastAPI, Header, HTTPException, Request, UploadFile  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from pydantic import BaseModel, ConfigDict, Field  # noqa: E402
+
+from api.diagnostic_routes import register_diagnostic_routes  # noqa: E402
+from api.transfer_core import material_rubric_fingerprint  # noqa: E402
+from api.transfer_routes import register_transfer_routes  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
+MAX_MATERIALS_PER_USER = 50
+
 # --- Supabase REST helper (raw HTTP) ------------------------------------------
-_supa_url = (os.getenv("SUPABASE_URL", "") or os.getenv("NEXT_PUBLIC_SUPABASE_URL", "")).strip().strip('"')
+_supa_url = (
+    os.getenv("SUPABASE_URL", "") or os.getenv("NEXT_PUBLIC_SUPABASE_URL", "")
+).strip().strip('"')
 _supa_service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip().strip('"')
+_archive_retry_secret = os.getenv("ARCHIVE_RETRY_SECRET", "").strip().strip('"')
 _supa_auth_key = (
     os.getenv("SUPABASE_ANON_KEY", "")
     or os.getenv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "")
@@ -75,6 +89,109 @@ def _supa_up(table: str, body: dict):
     )
     with _urllib.urlopen(req, timeout=10):
         pass
+
+
+def _supa_up_study_record(body: dict):
+    data = json.dumps(body).encode("utf-8")
+    req = _urllib.Request(
+        f"{_supa_url}/rest/v1/study_records?on_conflict=session_id,user_id",
+        data=data,
+        headers={
+            **_service_headers(),
+            "Content-Type": "application/json",
+            "Prefer": "resolution=ignore-duplicates",
+        },
+        method="POST",
+    )
+    with _urllib.urlopen(req, timeout=10):
+        pass
+
+def _base64url_encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def _base64url_decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+def _archive_retry_key() -> bytes | None:
+    key = _archive_retry_secret.encode("utf-8")
+    return key if len(key) >= 32 else None
+
+
+
+def _sign_archive_retry(record: dict) -> str | None:
+    """Return a tamper-evident browser receipt for one server-owned record."""
+    key = _archive_retry_key()
+    if key is None:
+        return None
+    payload = {
+        "version": 1,
+        "issued_at": datetime.now(UTC).isoformat(),
+        "record": record,
+    }
+    encoded = _base64url_encode(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    signature = _base64url_encode(
+        hmac.new(
+            key,
+            encoded.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+    )
+    return f"{encoded}.{signature}"
+
+
+def _verify_archive_retry(receipt: str) -> dict:
+    key = _archive_retry_key()
+    if key is None:
+        raise HTTPException(
+            503,
+            "云端恢复服务配置无效：ARCHIVE_RETRY_SECRET 必须至少包含 32 个 UTF-8 字节。",
+        )
+    try:
+        encoded, signature = receipt.split(".", 1)
+        expected = _base64url_encode(
+            hmac.new(
+                key,
+                encoded.encode("ascii"),
+                hashlib.sha256,
+            ).digest()
+        )
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("signature mismatch")
+        payload = json.loads(_base64url_decode(encoded).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("invalid payload")
+        if payload.get("version") != 1:
+            raise ValueError("invalid version")
+        issued_at = datetime.fromisoformat(payload["issued_at"])
+        if issued_at.tzinfo is None:
+            issued_at = issued_at.replace(tzinfo=UTC)
+        now = datetime.now(UTC)
+        if issued_at > now + timedelta(minutes=5):
+            raise HTTPException(422, "云端恢复凭据的签发时间无效。")
+        if now - issued_at > timedelta(days=90):
+            raise HTTPException(410, "这条恢复凭据已超过 90 天，请保留本地备份并联系维护者。")
+        record = payload["record"]
+        if not isinstance(record, dict):
+            raise ValueError("invalid payload")
+        if not isinstance(record.get("session_id"), str) or not isinstance(
+            record.get("user_id"),
+            str,
+        ):
+            raise ValueError("invalid record")
+        return record
+    except HTTPException:
+        raise
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ) as exc:
+        raise HTTPException(422, "云端恢复凭据无效或已被修改。") from exc
 
 
 def _supa_del(table: str, mid: str, user_id: str):
@@ -149,6 +266,27 @@ def _require_ai_quota(user_id: str, action: str) -> None:
         raise HTTPException(429, "今日 AI 使用额度已用完，请明天再试。")
 
 
+def _require_upload_capacity(user_id: str) -> None:
+    """Fail closed when one account has reached its persisted material cap."""
+    if not _supa_ok():
+        return
+    encoded_user = _urlparse.quote(user_id, safe="")
+    try:
+        rows = _supa_get(
+            "materials?select=id"
+            f"&user_id=eq.{encoded_user}"
+            f"&limit={MAX_MATERIALS_PER_USER + 1}"
+        )
+    except Exception as exc:
+        logger.warning("material_capacity_check_failed error=%s", type(exc).__name__)
+        raise HTTPException(503, "材料容量暂时无法安全校验，请稍后重试。") from exc
+    if len(rows or []) >= MAX_MATERIALS_PER_USER:
+        raise HTTPException(
+            409,
+            f"每个账号最多保存 {MAX_MATERIALS_PER_USER} 份材料，请删除旧材料后重试。",
+        )
+
+
 def _load_supa_materials(user_id: str):
     """Load only one authenticated user's materials into the shared process."""
     if not _supa_ok():
@@ -169,6 +307,16 @@ def _load_supa_materials(user_id: str):
             ):
                 p["_owner_id"] = user_id
                 store.seed_senet(p)
+                if not store.get_chunks(p["id"], user_id):
+                    # Cold-start restore must rebuild the same RAG source
+                    # excerpts the upload path creates; the payload keeps the
+                    # original text in each section's strict_track.
+                    restored_text = "\n".join(
+                        str(section.get("strict_track", ""))
+                        for section in p.get("sections", [])
+                        if isinstance(section, dict)
+                    )
+                    _set_source_chunks(p["id"], restored_text)
     except Exception as exc:
         logger.warning("material_restore_failed error=%s", type(exc).__name__)
 
@@ -190,9 +338,9 @@ settings = Settings()
 # --- In-memory store (stateless, rebuilt on cold start) -----------------------
 class MemStore:
     def __init__(self):
-        self._materials: Dict[str, dict] = {}
-        self._sessions: Dict[str, dict] = {}
-        self._chunks: Dict[str, list[dict]] = {}  # material_id -> [{text, embedding}]
+        self._materials: dict[str, dict] = {}
+        self._sessions: dict[str, dict] = {}
+        self._chunks: dict[str, list[dict]] = {}  # material_id -> [{text, embedding}]
 
     def seed_senet(self, senet: dict):
         material_id = senet["id"]
@@ -208,7 +356,7 @@ class MemStore:
             return []
         return self._chunks.get(material_id, [])
 
-    def list_materials(self, user_id: str | None) -> List[dict]:
+    def list_materials(self, user_id: str | None) -> list[dict]:
         return [
             material for material in self._materials.values()
             if material.get("id") == "senet-cvpr-2018"
@@ -256,7 +404,7 @@ class MemStore:
         s["result"] = result
         return s
 
-    def archive_rows(self, user_id: str) -> List[dict]:
+    def archive_rows(self, user_id: str) -> list[dict]:
         return [
             s for s in self._sessions.values()
             if s["status"] == "completed" and s.get("_owner_id") == user_id
@@ -280,10 +428,12 @@ SENET_MATERIAL = dict(
              summary="普通卷积把通道关系隐式地埋在卷积核里，网络缺少根据当前输入显式调整通道响应的机制。",
              source=dict(label="PDF 第 2—3 页", detail="第 3 节开头")),
         dict(key="method", title="方法",
-             summary="先用全局平均池化压缩空间信息，再用两层门控生成 C 个通道权重，最后逐通道缩放原特征。",
+             summary=("先用全局平均池化压缩空间信息，再用两层门控生成 C 个通道权重，"
+                      "最后逐通道缩放原特征。"),
              source=dict(label="PDF 第 2—3 页", detail="Figure 1；公式（2）—（4）")),
         dict(key="evidence", title="证据",
-             summary="SE block 接入 ResNet、ResNeXt、VGG 和 Inception 等架构后，ImageNet 验证集错误率普遍下降。",
+             summary=("SE block 接入 ResNet、ResNeXt、VGG 和 Inception 等架构后，"
+                      "ImageNet 验证集错误率普遍下降。"),
              source=dict(label="PDF 第 5—7 页", detail="Table 2、Table 3、Table 5、Table 6")),
         dict(key="conclusion", title="结论",
              summary="输入相关的通道重标定可以用较小计算开销增强多种 CNN 主干的表示能力。",
@@ -299,20 +449,33 @@ SENET_MATERIAL = dict(
     ],
     sections=[
         dict(id="squeeze", title="Squeeze", eyebrow="全局信息嵌入",
-             strict_track="输入 U∈R^(H×W×C)。对第 c 个通道执行全局平均池化：z_c=1/(H×W)·Σ_iΣ_j u_c(i,j)。张量从 H×W×C 变为 1×1×C。每个通道保留一个全局统计值，但具体空间位置被压缩。",
-             companion_track="先别被名字吓到。Squeeze 不是把通道删掉，而是给每个通道写一句摘要。原来一个通道有 H×W 个数，现在先平均成一个数，所以 C 个通道仍然都在。",
+             strict_track=("输入 U∈R^(H×W×C)。对第 c 个通道执行全局平均池化："
+                           "z_c=1/(H×W)·Σ_iΣ_j u_c(i,j)。张量从 H×W×C 变为 1×1×C。"
+                           "每个通道保留一个全局统计值，但具体空间位置被压缩。"),
+             companion_track=("先别被名字吓到。Squeeze 不是把通道删掉，而是给每个通道写一句摘要。"
+                              "原来一个通道有 H×W 个数，现在先平均成一个数，"
+                              "所以 C 个通道仍然都在。"),
              source=dict(label="PDF 第 3 页", detail="3.1 节与公式（2）")),
         dict(id="excitation", title="Excitation", eyebrow="自适应通道门控",
-             strict_track="s=σ(W₂·ReLU(W₁·z))。若 reduction ratio 为 r，维度依次为 C→C/r→C。sigmoid 为每个通道生成独立的 0—1 门控值；通道不是互斥关系，因此不是 softmax。",
-             companion_track="把 C 句通道摘要放在一起判断：谁该大声一点，谁先小点声。两层全连接先压缩再恢复，最后得到 C 个音量旋钮。多个通道可以同时重要。",
+             strict_track=("s=σ(W₂·ReLU(W₁·z))。若 reduction ratio 为 r，维度依次为 C→C/r→C。"
+                           "sigmoid 为每个通道生成独立的 0—1 门控值；"
+                           "通道不是互斥关系，因此不是 softmax。"),
+             companion_track=("把 C 句通道摘要放在一起判断：谁该大声一点，谁先小点声。"
+                              "两层全连接先压缩再恢复，最后得到 C 个音量旋钮。"
+                              "多个通道可以同时重要。"),
              source=dict(label="PDF 第 3 页", detail="3.2 节与公式（3）")),
         dict(id="scale", title="Scale", eyebrow="逐通道重标定",
-             strict_track="第 c 个输出通道为 X̃_c=s_c·u_c。标量 s_c 广播到该通道所有空间位置，因此输出形状仍为 H×W×C。权重由当前输入计算，不是训练后固定常数。",
-             companion_track="现在把每个通道乘上自己的音量旋钮。形状完全不变，只是响应强弱变了。同一通道遇到不同图片时权重也会变；把它说成固定剪枝，就绕偏了。",
+             strict_track=("第 c 个输出通道为 X̃_c=s_c·u_c。标量 s_c 广播到该通道所有空间位置，"
+                           "因此输出形状仍为 H×W×C。权重由当前输入计算，不是训练后固定常数。"),
+             companion_track=("现在把每个通道乘上自己的音量旋钮。形状完全不变，只是响应强弱变了。"
+                              "同一通道遇到不同图片时权重也会变；把它说成固定剪枝，就绕偏了。"),
              source=dict(label="PDF 第 3 页", detail="公式（4）")),
         dict(id="resnet", title="接入 ResNet", eyebrow="残差分支位置",
-             strict_track="SE 作用于 non-identity residual branch。先计算 residual transform，再执行 SE scale，最后与 identity branch 相加。对应表达为 output=SE(residual(x))+identity(x)。",
-             companion_track="两条路别搅一锅：SE 只调 residual 那条路，调完才和 identity 会合。看 Figure 3 的箭头，位置比背公式更重要。",
+             strict_track=("SE 作用于 non-identity residual branch。先计算 residual transform，"
+                           "再执行 SE scale，最后与 identity branch 相加。"
+                           "对应表达为 output=SE(residual(x))+identity(x)。"),
+             companion_track=("两条路别搅一锅：SE 只调 residual 那条路，调完才和 identity 会合。"
+                              "看 Figure 3 的箭头，位置比背公式更重要。"),
              source=dict(label="PDF 第 4 页", detail="Figure 3 与 3.3 节")),
     ],
     questions=[
@@ -320,16 +483,19 @@ SENET_MATERIAL = dict(
              prompt="为什么 Squeeze 要把每个 H×W 通道压缩成一个数？这样获得了什么，又丢失了什么？",
              hint="分别考虑全局上下文和空间位置。",
              source=dict(label="PDF 第 3 页", detail="3.1 节与公式（2）"),
-             answer_guide="全局平均池化为每个通道生成利用整张特征图的全局描述；保留 C 个通道，但压缩了具体空间位置与分布信息。",
+             answer_guide=("全局平均池化为每个通道生成利用整张特征图的全局描述；"
+                           "保留 C 个通道，但压缩了具体空间位置与分布信息。"),
              max_score=4),
         dict(id="q2", kind="tensor",
-             prompt="输入 U 的形状是 32×32×256，reduction ratio r=16。依次写出 Squeeze、第一层 FC、第二层 FC+sigmoid、Scale 后的形状。",
+             prompt=("输入 U 的形状是 32×32×256，reduction ratio r=16。"
+                     "依次写出 Squeeze、第一层 FC、第二层 FC+sigmoid、Scale 后的形状。"),
              hint="r 只控制中间瓶颈维度。",
              source=dict(label="PDF 第 3—4 页", detail="公式（3）、（4）与 Figure 3"),
              answer_guide="1×1×256 → 16 → 256 → 32×32×256。",
              max_score=4),
         dict(id="q3", kind="structure",
-             prompt="哪种写法符合论文 Figure 3？A. SE(residual(x)+identity(x))；B. SE(residual(x))+identity(x)。请说明理由。",
+             prompt=("哪种写法符合论文 Figure 3？A. SE(residual(x)+identity(x))；"
+                     "B. SE(residual(x))+identity(x)。请说明理由。"),
              hint="观察 SE 位于哪一条分支、在相加节点之前还是之后。",
              source=dict(label="PDF 第 4 页", detail="Figure 3"),
              answer_guide="选择 B。SE 缩放 residual/non-identity branch，之后才与 identity 相加。",
@@ -353,7 +519,8 @@ def _seed_senet_chunks():
             loop.close()
             store.set_chunks("senet-cvpr-2018", [
                 {"text": c, "embedding": e}
-                for c, e in zip(chunks, embeddings)
+                # Embeddings may be missing when the provider is unreachable.
+                for c, e in zip(chunks, embeddings, strict=False)
             ])
     except Exception:
         pass
@@ -372,8 +539,10 @@ def _contains(text: str, *terms: str) -> bool:
 
 def _verdict(score: int, max_score: int) -> str:
     ratio = score / max_score
-    if ratio >= 0.75: return "掌握"
-    if ratio >= 0.4: return "部分掌握"
+    if ratio >= 0.75:
+        return "掌握"
+    if ratio >= 0.4:
+        return "部分掌握"
     return "需要回看"
 
 
@@ -429,8 +598,10 @@ def evaluate_senet(response: dict) -> dict:
             q_results.append(dict(
                 question_id=rid, verdict=_verdict(score, 4), score=score,
                 max_score=4, misconception_tags=tags,
-                feedback="检查各阶段形状：Squeeze → 1×1×C，FC1 → 1×1×C/r，FC2 → 1×1×C，Scale → H×W×C。",
-                source=dict(label="PDF 第 3—4 页", detail="公式（3）、（4）") if score < 3 else None,
+                feedback=("检查各阶段形状：Squeeze → 1×1×C，FC1 → 1×1×C/r，"
+                          "FC2 → 1×1×C，Scale → H×W×C。"),
+                source=(dict(label="PDF 第 3—4 页", detail="公式（3）、（4）")
+                        if score < 3 else None),
             ))
             total_score += score
 
@@ -563,6 +734,13 @@ def _chunk_text(text: str, chunk_size: int = 400, overlap: int = 80) -> list[str
     return [c for c in chunks if len(c) > 20]
 
 
+def _set_source_chunks(material_id: str, source_text: str) -> None:
+    """Chunk source text into local RAG excerpts (no embedding request)."""
+    chunk_texts = _chunk_text(source_text[:10000]) if source_text else []
+    if chunk_texts:
+        store.set_chunks(material_id, [{"text": chunk} for chunk in chunk_texts])
+
+
 async def _embed_texts(texts: list[str]) -> list[list[float]]:
     """Get embeddings from DeepSeek API."""
     from openai import OpenAI
@@ -583,7 +761,7 @@ async def _embed_texts(texts: list[str]) -> list[list[float]]:
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     """Compute cosine similarity between two vectors."""
-    dot = sum(x * y for x, y in zip(a, b))
+    dot = sum(x * y for x, y in zip(a, b, strict=False))
     norm_a = sum(x * x for x in a) ** 0.5
     norm_b = sum(x * x for x in b) ** 0.5
     return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
@@ -676,11 +854,17 @@ async def evaluate_with_deepseek(
             rag_context = "\n\n相关原文片段：\n" + "\n---\n".join(relevant)
 
     prompt = {
-        "task": ("作为问渠诊断器，根据评分依据和提供的原文片段评估学习者的回答和复述。用中文。"
-                 if rag_context else "作为问渠诊断器，根据评分依据评估学习者的回答和复述。用中文。"),
+        "task": (
+            "作为问渠诊断器，根据评分依据和提供的原文片段评估学习者的回答和复述。用中文。"
+            if rag_context
+            else "作为问渠诊断器，根据评分依据评估学习者的回答和复述。用中文。"
+        ),
         "material": material_title,
         "questions": question_context,
-        "answers": [{"question_id": a.get("question_id",""), "response": a.get("response","")} for a in answers],
+        "answers": [
+            {"question_id": a.get("question_id",""), "response": a.get("response","")}
+            for a in answers
+        ],
         "retelling": retelling,
     }
     if rag_context:
@@ -712,7 +896,10 @@ async def evaluate_with_deepseek(
         mastery=parsed.mastery,
         headline=parsed.headline,
         question_results=[qr.model_dump() for qr in parsed.question_results],
-        retelling=parsed.retelling.model_dump() | {"misconception_tags": parsed.retelling.misconception_tags},
+        retelling=(
+            parsed.retelling.model_dump()
+            | {"misconception_tags": parsed.retelling.misconception_tags}
+        ),
         misconception_tags=parsed.misconception_tags,
     )
 
@@ -739,6 +926,167 @@ class EvaluationRequest(BaseModel):
     )
     persona_id: str = Field(default="huangfeng", min_length=1, max_length=64)
     questions: list[QuestionReference] = Field(default_factory=list, max_length=3)
+    expected_user_id: str | None = Field(default=None, min_length=1, max_length=64)
+    review_source_session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    review_interval_days: int | None = Field(default=None)
+
+
+class ArchiveRetryRequest(BaseModel):
+    retry_token: str = Field(min_length=20, max_length=100_000)
+    expected_user_id: str = Field(min_length=1, max_length=64)
+
+
+def _parse_server_datetime(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _validated_review_link(
+    req: EvaluationRequest, user_id: str | None, material: dict, session_id: str
+) -> dict | None:
+    has_review_source = req.review_source_session_id is not None
+    has_review_interval = req.review_interval_days is not None
+    if user_id is None:
+        if req.expected_user_id is not None or has_review_source or has_review_interval:
+            raise HTTPException(422, "匿名学习不能提交云端账号或复习来源。")
+        return None
+    if req.expected_user_id != user_id:
+        raise HTTPException(409, "登录账号状态不一致，本次记录不会归入当前账号。")
+    if has_review_source != has_review_interval:
+        raise HTTPException(422, "复习来源与间隔必须同时提供。")
+    if not has_review_source:
+        return None
+    if req.review_interval_days not in (1, 3, 7):
+        raise HTTPException(422, "复习间隔只能是 1、3 或 7 天。")
+    if req.review_source_session_id == session_id:
+        raise HTTPException(422, "复习记录不能引用自身。")
+    if not _supa_ok():
+        raise HTTPException(503, "云端复习来源暂时不可验证，本次不会生成保持率记录。")
+
+    encoded_source = _urlparse.quote(req.review_source_session_id or "", safe="")
+    encoded_user = _urlparse.quote(user_id, safe="")
+    try:
+        source_rows = _supa_get(
+            "study_records?select=session_id,material_id,completed_at,"
+            "server_verified_at,session_data"
+            f"&session_id=eq.{encoded_source}&user_id=eq.{encoded_user}&limit=1"
+        )
+        prior_rows = _supa_get(
+            "study_records?select=session_id,server_verified_at,session_data"
+            f"&user_id=eq.{encoded_user}"
+            f"&session_data->review->>source_session_id=eq.{encoded_source}"
+        )
+    except Exception as exc:
+        logger.warning("review_source_check_failed error=%s", type(exc).__name__)
+        raise HTTPException(502, "云端复习来源校验失败。") from exc
+
+    material_id = str(material.get("id", ""))
+    if not source_rows or source_rows[0].get("material_id") != material_id:
+        raise HTTPException(422, "复习来源记录不存在、材料不一致或不属于当前账号。")
+    source = source_rows[0]
+    source_data = source.get("session_data")
+    if (
+        not source.get("server_verified_at")
+        or not isinstance(source_data, dict)
+        or source_data.get("review") is not None
+        or source_data.get("transfer") is not None
+    ):
+        raise HTTPException(422, "复习来源不是可信的原始学习基线。")
+
+    current_fingerprint = material_rubric_fingerprint(material)
+    source_fingerprint = source_data.get("rubric_fingerprint")
+    if source_fingerprint != current_fingerprint:
+        raise HTTPException(409, "材料或评分规则已经变化，旧基线不能继续比较。")
+    source_completed = _parse_server_datetime(source.get("completed_at"))
+    if source_completed is None:
+        raise HTTPException(422, "复习来源缺少可信的完成时间。")
+
+    interval_days = int(req.review_interval_days)
+    due_at = source_completed + timedelta(days=interval_days)
+    checked_at = datetime.now(UTC)
+    if checked_at < due_at:
+        raise HTTPException(425, "这次延迟复测尚未到期，请在计划时间后再提交。")
+
+    prior_intervals: set[int] = set()
+    for row in prior_rows if isinstance(prior_rows, list) else []:
+        row_data = row.get("session_data")
+        link = row_data.get("review") if isinstance(row_data, dict) else None
+        if (
+            row.get("server_verified_at")
+            and isinstance(link, dict)
+            and link.get("source_session_id") == req.review_source_session_id
+            and link.get("measurement_version") == 1
+            and link.get("interval_days") in (1, 3, 7)
+        ):
+            prior_intervals.add(int(link["interval_days"]))
+    if interval_days in prior_intervals:
+        raise HTTPException(409, "这个来源的同一复习间隔已经完成，不能重复计入。")
+
+    return {
+        "source_session_id": req.review_source_session_id,
+        "interval_days": interval_days,
+        "source_completed_at": source_completed.isoformat(),
+        "due_at": due_at.isoformat(),
+        "source_rubric_fingerprint": source_fingerprint,
+        "measurement_version": 1,
+        "prior_completed_intervals": sorted(prior_intervals),
+    }
+
+
+def _finalize_review_link(review_link: dict | None, completed_at: str) -> dict | None:
+    if review_link is None:
+        return None
+    source_completed = _parse_server_datetime(review_link.get("source_completed_at"))
+    due_at = _parse_server_datetime(review_link.get("due_at"))
+    review_completed = _parse_server_datetime(completed_at)
+    if source_completed is None or due_at is None or review_completed is None:
+        raise HTTPException(500, "服务端无法生成可信复习时间记录。")
+    finalized = dict(review_link)
+    finalized["review_completed_at"] = review_completed.isoformat()
+    finalized["actual_delay_seconds"] = int(
+        (review_completed - source_completed).total_seconds()
+    )
+    finalized["timing_status"] = (
+        "on_time"
+        if review_completed <= due_at + timedelta(days=1)
+        else "late"
+    )
+    return finalized
+
+
+def _claim_review_measurement(
+    review_link: dict | None,
+    user_id: str | None,
+    session_id: str,
+) -> None:
+    if review_link is None:
+        return
+    if user_id is None:
+        raise HTTPException(422, "匿名学习不能认领可信复习测量。")
+    try:
+        claimed = _supa_rpc(
+            "claim_retention_measurement",
+            {
+                "p_user_id": user_id,
+                "p_source_session_id": review_link["source_session_id"],
+                "p_interval_days": review_link["interval_days"],
+                "p_session_id": session_id,
+            },
+        )
+    except Exception as exc:
+        logger.warning("review_measurement_claim_failed error=%s", type(exc).__name__)
+        raise HTTPException(502, "云端复习测量认领失败，本次尚未评分。") from exc
+    if claimed is not True:
+        raise HTTPException(409, "这个来源的同一复习间隔已被其他会话认领。")
+
+
 
 
 # --- FastAPI app -------------------------------------------------------------
@@ -844,7 +1192,7 @@ def _normalize_evaluation_result(result: dict, questions: list[dict]) -> dict:
     for question in questions:
         qid = str(question.get("id", ""))
         max_score = _bounded_int(question.get("max_score"), 1, 20, 4)
-        expected.append((qid, max_score))
+        expected.append((qid, max_score, question.get("source")))
 
     raw_rows = result.get("question_results", []) if isinstance(result, dict) else []
     raw_by_id = {}
@@ -857,7 +1205,7 @@ def _normalize_evaluation_result(result: dict, questions: list[dict]) -> dict:
     total_score = 0
     total_max = 0
     all_tags: list[str] = []
-    for qid, max_score in expected:
+    for qid, max_score, question_source in expected:
         raw = raw_by_id.get(qid, {})
         score = _bounded_int(raw.get("score"), 0, max_score, 0)
         tags = _safe_tags(raw.get("misconception_tags"))
@@ -869,8 +1217,15 @@ def _normalize_evaluation_result(result: dict, questions: list[dict]) -> dict:
             "feedback": str(raw.get("feedback", ""))[:2000],
             "misconception_tags": tags,
         }
-        if isinstance(raw.get("source"), dict):
-            normalized["source"] = raw["source"]
+        source = raw.get("source") if isinstance(raw.get("source"), dict) else question_source
+        if isinstance(source, dict):
+            detail = str(source.get("detail") or "")[:500]
+            normalized["source"] = {
+                "label": str(source.get("label") or "原文证据")[:500],
+                "detail": detail or None,
+            }
+        else:
+            normalized["source"] = {"label": "原文证据", "detail": None}
         normalized_rows.append(normalized)
         total_score += score
         total_max += max_score
@@ -906,23 +1261,17 @@ def _normalize_evaluation_result(result: dict, questions: list[dict]) -> dict:
         },
         "misconception_tags": all_tags,
         "review_sources": [],
-        "next_step": "回看材料中对应证据后再答一次。" if mastery < 60 else "继续用自己的话复述，并核对原文证据。",
+        "next_step": (
+            "回看材料中对应证据后再答一次。"
+            if mastery < 60
+            else "继续用自己的话复述，并核对原文证据。"
+        ),
     }
 
 
 @app.get("/api/health")
 def health() -> dict:
-    ai_configured = (
-        bool(settings.deepseek_api_key) if settings.ai_provider == "deepseek"
-        else bool(settings.openai_api_key)
-    )
-    return {
-        "status": "ok",
-        "version": "v.4",
-        "ai_configured": ai_configured,
-        "ai_provider": settings.ai_provider,
-        "model": settings.deepseek_model if settings.ai_provider == "deepseek" else settings.openai_model,
-    }
+    return {"status": "ok", "version": "v.5"}
 
 
 @app.get("/api/personas")
@@ -966,8 +1315,8 @@ def _extract_text(filename: str, content: bytes) -> str:
     if suffix in {".md", ".markdown"}:
         try:
             return content.decode("utf-8")[:60000]
-        except UnicodeDecodeError:
-            raise HTTPException(400, "Markdown 文件必须使用 UTF-8 编码。")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(400, "Markdown 文件必须使用 UTF-8 编码。") from exc
 
     if suffix == ".pdf":
         # Try pymupdf first
@@ -983,7 +1332,7 @@ def _extract_text(filename: str, content: bytes) -> str:
             if len(text) < 200:
                 raise HTTPException(400, "没有提取到足够文字，可能为扫描版 PDF，暂不支持 OCR。")
             return text[:60000]
-        except ImportError:
+        except ImportError as exc:
             # Fallback: try basic extraction
             try:
                 decoded = content.decode("latin-1", errors="ignore")
@@ -995,7 +1344,7 @@ def _extract_text(filename: str, content: bytes) -> str:
                     return "\n".join(text_parts)[:60000]
             except Exception:
                 pass
-            raise HTTPException(400, "PDF 文本提取失败，建议先转换为 Markdown 格式上传。")
+            raise HTTPException(400, "PDF 文本提取失败，建议先转换为 Markdown 格式上传。") from exc
         except HTTPException:
             raise
         except Exception as exc:
@@ -1015,6 +1364,44 @@ class MaterialGeneratePayload(BaseModel):
     questions: list[dict]
 
 
+class AISectionTranslation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(default="", max_length=200)
+    strict_track: str = Field(default="", max_length=3000)
+    companion_track: str = Field(default="", max_length=2000)
+
+
+class AIQuestionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default="", max_length=16)
+    kind: str = Field(default="concept", max_length=32)
+    prompt: str = Field(default="", max_length=1000)
+    hint: str = Field(default="", max_length=500)
+    source: str = Field(default="", max_length=500)
+    answer_guide: str = Field(default="", max_length=2000)
+    max_score: int = Field(default=4, ge=1, le=20)
+
+
+class AIMapSummaries(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    problem: str = Field(default="", max_length=1000)
+    method: str = Field(default="", max_length=1000)
+    evidence: str = Field(default="", max_length=1000)
+    conclusion: str = Field(default="", max_length=1000)
+    limitations: str = Field(default="", max_length=1000)
+
+
+class AIUploadPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sections_translation: list[AISectionTranslation] = Field(default_factory=list, max_length=3)
+    questions: list[AIQuestionPayload] = Field(default_factory=list, max_length=3)
+    map_summaries: AIMapSummaries = Field(default_factory=AIMapSummaries)
+
+
 async def _generate_material_via_ai(filename: str, text: str) -> dict:
     """Call DeepSeek to generate learning material. Fast-optimised for Vercel 10s limit."""
     from openai import OpenAI
@@ -1031,7 +1418,14 @@ async def _generate_material_via_ai(filename: str, text: str) -> dict:
     )
     model = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
 
-    prompt = f"文件: {filename}\n\n内容摘要:\n{text[:2000]}\n\n生成学习包 JSON: title(标题), subtitle(副标题), estimated_minutes, difficulty, map(5节点 problem/method/evidence/conclusion/limitations), learning_goals(3个), sections(3-4个, 每段含id/title/eyebrow/strict_track/companion_track/source), questions(3道, 每道含id/kind/prompt/hint/source/answer_guide/max_score)。只输出JSON，不用markdown。用中文。"
+    prompt = (
+        f"文件: {filename}\n\n内容摘要:\n{text[:2000]}\n\n生成学习包 JSON: title(标题), "
+        "subtitle(副标题), estimated_minutes, difficulty, "
+        "map(5节点 problem/method/evidence/conclusion/limitations), learning_goals(3个), "
+        "sections(3-4个, 每段含id/title/eyebrow/strict_track/companion_track/source), "
+        "questions(3道, 每道含id/kind/prompt/hint/source/answer_guide/max_score)。"
+        "只输出JSON，不用markdown。用中文。"
+    )
 
     resp = client.chat.completions.create(
         model=model,
@@ -1070,16 +1464,27 @@ async def _ai_generate(filename: str, source_text: str) -> dict:
         "task": "根据以下英文学术材料生成中文翻译和针对性理解题。",
         "text": excerpt,
         "requirements": {
-            "sections_translation": "将原文拆为2-3段，每段给出中文翻译（companion_track），保留原文（strict_track）",
-            "questions": "生成3道中文理解题，针对材料的具体内容，不是通用模板。每道含id(q1/q2/q3)/kind(concept/method/evidence)/prompt/hint/source/answer_guide/max_score。用材料中的术语、公式和具体概念",
-            "map_summaries": "为5个地图节点(problem/method/evidence/conclusion/limitations)各生成一个中文摘要，基于材料实际内容"
+            "sections_translation": (
+                "将原文拆为2-3段，每段给出中文翻译（companion_track），保留原文（strict_track）"
+            ),
+            "questions": (
+                "生成3道中文理解题，针对材料的具体内容，不是通用模板。"
+                "每道含id(q1/q2/q3)/kind(concept/method/evidence)/prompt/hint/source/"
+                "answer_guide/max_score。用材料中的术语、公式和具体概念"
+            ),
+            "map_summaries": (
+                "为5个地图节点(problem/method/evidence/conclusion/limitations)"
+                "各生成一个中文摘要，基于材料实际内容"
+            ),
         }
     }, ensure_ascii=False)
 
     resp = client.chat.completions.create(
         model=model,
         messages=[
-            {"role": "system", "content": "你是学术材料处理引擎。只输出合法JSON，不用markdown代码块。所有文本用中文。"},
+            {"role": "system", "content": (
+                "你是学术材料处理引擎。只输出合法JSON，不用markdown代码块。所有文本用中文。"
+            )},
             {"role": "user", "content": prompt},
         ],
         response_format={"type": "json_object"},
@@ -1091,10 +1496,7 @@ async def _ai_generate(filename: str, source_text: str) -> dict:
     raw = resp.choices[0].message.content
     if not raw:
         return {}
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
+    return AIUploadPayload.model_validate_json(raw).model_dump()
 
 
 @app.post("/api/materials/upload", status_code=201)
@@ -1122,6 +1524,10 @@ async def upload_material(
         raise HTTPException(400, "文件类型与扩展名不匹配。")
     source_type = "pdf" if suffix == ".pdf" else "markdown"
 
+    _require_upload_capacity(user_id)
+    if not _consume_ai_quota(user_id, "upload"):
+        raise HTTPException(429, "今日材料上传额度已用完，请明天再试。")
+
     content = await file.read(10 * 1024 * 1024 + 1)
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(413, "文件不能超过 10 MB。")
@@ -1141,22 +1547,36 @@ async def upload_material(
 
     # --- AI generation (non-blocking — if it fails, material still works) ---
     ai_data = {}
-    generation = {"status": "fallback", "message": "已先生成原文学习流；AI 题目与陪读内容尚未生成。"}
+    generation = {
+        "status": "fallback",
+        "message": "已先生成原文学习流；AI 题目与陪读内容尚未生成。",
+    }
     has_ai = bool(os.getenv("DEEPSEEK_API_KEY"))
     if has_ai and source_text and len(source_text) > 100:
-        _require_ai_quota(user_id, "upload")
         started_at = time.monotonic()
         try:
             ai_data = await _ai_generate(filename, source_text)
             if ai_data:
                 generation = {"status": "ready", "message": "AI 已生成针对性题目与陪读内容。"}
             else:
-                generation = {"status": "fallback", "message": "AI 未返回可用内容；可在资料库重新生成。"}
+                generation = {
+                    "status": "fallback",
+                    "message": "AI 未返回可用内容；可在资料库重新生成。",
+                }
         except Exception as exc:
-            logger.warning("upload_ai_generation_failed filename=%s error=%s", filename, type(exc).__name__)
-            generation = {"status": "fallback", "message": "AI 生成暂时不可用；可在资料库重新生成。"}
+            logger.warning(
+                "upload_ai_generation_failed filename=%s error=%s",
+                filename, type(exc).__name__,
+            )
+            generation = {
+                "status": "fallback",
+                "message": "AI 生成暂时不可用；可在资料库重新生成。",
+            }
         finally:
-            logger.info("upload_ai_generation_finished filename=%s elapsed_ms=%d status=%s", filename, int((time.monotonic() - started_at) * 1000), generation["status"])
+            logger.info(
+                "upload_ai_generation_finished filename=%s elapsed_ms=%d status=%s",
+                filename, int((time.monotonic() - started_at) * 1000), generation["status"],
+            )
 
     # --- Sections (translated if AI succeeded) ----------------------------
     text_len = len(source_text)
@@ -1196,7 +1616,10 @@ async def upload_material(
                 id=f"s{i+1}", title=["开篇与背景", "核心内容", "结论与要点"][i],
                 eyebrow=f"{filename} · 第{i+1}部分",
                 strict_track=part[:3000],
-                companion_track="尚未完成 AI 陪读生成。可先依据严格轨学习，随后在资料库选择“重新生成”获取针对性讲解。",
+                companion_track=(
+                    "尚未完成 AI 陪读生成。可先依据严格轨学习，"
+                    "随后在资料库选择“重新生成”获取针对性讲解。"
+                ),
                 source=dict(label="上传文件"),
             ))
 
@@ -1207,7 +1630,7 @@ async def upload_material(
     # Position each map node summary at a different part of the text
     map_positions = [0, 0.15, 0.35, 0.60, 0.78]  # fraction into source_text
     map_items = []
-    for key, mtitle, pos in zip(map_keys, map_titles, map_positions):
+    for key, mtitle, pos in zip(map_keys, map_titles, map_positions, strict=True):
         summary = ai_map.get(key, "") if isinstance(ai_map, dict) else ""
         if not summary and source_text and len(source_text) > 100:
             start = int(len(source_text) * pos)
@@ -1221,7 +1644,9 @@ async def upload_material(
             summary = chunk if len(chunk) > 40 else source_text[start:start + 300].strip()
         if not summary:
             summary = "阅读材料后自行总结"
-        map_items.append(dict(key=key, title=mtitle, summary=summary, source=dict(label="上传文件")))
+        map_items.append(dict(
+            key=key, title=mtitle, summary=summary, source=dict(label="上传文件"),
+        ))
 
     # --- Smart questions (AI or generic) ------------------------------------
     ai_questions = ai_data.get("questions", []) if ai_data else []
@@ -1239,13 +1664,15 @@ async def upload_material(
             ))
     else:
         questions = [
-            dict(id="q1", kind="concept", prompt="这篇文章/材料要解决什么问题？作者是如何定位这个问题的？",
+            dict(id="q1", kind="concept",
+                 prompt="这篇文章/材料要解决什么问题？作者是如何定位这个问题的？",
                  hint="关注开篇的问题陈述和研究动机。", source=dict(label="材料开头"),
                  answer_guide="准确描述研究问题和动机。", max_score=4),
             dict(id="q2", kind="method", prompt="作者使用了什么方法或技术方案？请描述关键步骤。",
                  hint="关注方法部分的具体步骤。", source=dict(label="材料方法部分"),
                  answer_guide="准确描述方法的关键步骤。", max_score=4),
-            dict(id="q3", kind="evidence", prompt="作者得到了什么结论？有什么证据支持，又有哪些局限？",
+            dict(id="q3", kind="evidence",
+                 prompt="作者得到了什么结论？有什么证据支持，又有哪些局限？",
                  hint="区分论文结论和你自己的推断。", source=dict(label="材料结论部分"),
                  answer_guide="指出结论、证据和局限。", max_score=3),
         ]
@@ -1256,7 +1683,9 @@ async def upload_material(
         source_type=source_type, estimated_minutes=20, difficulty="自助探索",
         progress=0, created_at=datetime.now(UTC).isoformat(),
         map=map_items,
-        learning_goals=["理解材料要解决的核心问题", "掌握关键方法或技术", "能用自己的话复述主要发现"],
+        learning_goals=[
+        "理解材料要解决的核心问题", "掌握关键方法或技术", "能用自己的话复述主要发现",
+    ],
         sections=sections,
         questions=questions,
         generation=generation,
@@ -1270,15 +1699,15 @@ async def upload_material(
         try:
             _supa_up("materials", {"id": mid, "user_id": user_id, "payload_json": material})
         except Exception as exc:
-            logger.warning("material_persist_failed material_id=%s error=%s", mid, type(exc).__name__)
+            logger.warning(
+                "material_persist_failed material_id=%s error=%s", mid, type(exc).__name__
+            )
             store.delete_material(mid, user_id)
             raise HTTPException(503, "材料暂时无法安全保存，请稍后重试。") from exc
 
     # Keep source excerpts locally.  Embedding them here used to add a second
     # sequential DeepSeek request to upload and delay the first visible lesson.
-    chunk_texts = _chunk_text(source_text[:10000]) if source_text else []
-    if chunk_texts:
-        store.set_chunks(mid, [{"text": chunk} for chunk in chunk_texts])
+    _set_source_chunks(mid, source_text)
 
     return _public_material(material)
 
@@ -1300,7 +1729,10 @@ def delete_material(
         try:
             _supa_del("materials", material_id, user_id)
         except Exception as exc:
-            logger.warning("material_delete_persist_failed material_id=%s error=%s", material_id, type(exc).__name__)
+            logger.warning(
+                "material_delete_persist_failed material_id=%s error=%s",
+                material_id, type(exc).__name__,
+            )
             raise HTTPException(503, "材料暂时无法安全删除，请稍后重试。") from exc
     store.delete_material(material_id, user_id)
     return {"deleted": material_id}
@@ -1335,10 +1767,16 @@ async def regenerate_material(
     try:
         ai_data = await _ai_generate(filename, source_text)
     except Exception as exc:
-        logger.warning("material_regeneration_failed material_id=%s error=%s", material_id, type(exc).__name__)
+        logger.warning(
+            "material_regeneration_failed material_id=%s error=%s",
+            material_id, type(exc).__name__,
+        )
         raise HTTPException(502, "AI 重新生成暂时不可用，请稍后重试。") from exc
     finally:
-        logger.info("material_regeneration_finished material_id=%s elapsed_ms=%d", material_id, int((time.monotonic() - started_at) * 1000))
+        logger.info(
+            "material_regeneration_finished material_id=%s elapsed_ms=%d",
+            material_id, int((time.monotonic() - started_at) * 1000),
+        )
 
     if not ai_data:
         raise HTTPException(502, "AI 没有返回可用内容，请稍后重试。")
@@ -1348,7 +1786,9 @@ async def regenerate_material(
         if ai_sections and isinstance(ai_sections, list):
             existing = list(m.get("sections", []))
             for i, s in enumerate(ai_sections[:len(existing)]):
-                existing[i]["companion_track"] = s.get("companion_track", existing[i].get("companion_track",""))
+                existing[i]["companion_track"] = s.get(
+                    "companion_track", existing[i].get("companion_track","")
+                )
             m["sections"] = existing
 
         ai_map = ai_data.get("map_summaries") or {}
@@ -1377,7 +1817,10 @@ async def regenerate_material(
         try:
             _supa_up("materials", {"id": material_id, "user_id": user_id, "payload_json": m})
         except Exception as exc:
-            logger.warning("material_persist_failed material_id=%s error=%s", material_id, type(exc).__name__)
+            logger.warning(
+                "material_persist_failed material_id=%s error=%s",
+                material_id, type(exc).__name__,
+            )
             store.seed_senet(original_material)
             raise HTTPException(503, "材料更新暂时无法安全保存，请稍后重试。") from exc
 
@@ -1449,14 +1892,17 @@ async def evaluate_session(
     is_senet = material_id == "senet-cvpr-2018"
     chunks = store.get_chunks(material_id, user_id)
     material_title = material.get("title", "")
+    review_link = _validated_review_link(req, user_id, material, session_id)
 
     if is_senet:
+        _claim_review_measurement(review_link, user_id, session_id)
         result = evaluate_senet(dict(answers=answers, retelling=req.retelling))
         result = _normalize_evaluation_result(result, questions)
         result["evaluator"] = "rules"
     elif has_ai:
         assert user_id is not None
         _require_ai_quota(user_id, "evaluate")
+        _claim_review_measurement(review_link, user_id, session_id)
         started_at = time.monotonic()
         try:
             result = await evaluate_with_deepseek(
@@ -1467,10 +1913,16 @@ async def evaluate_session(
                 material_title=material_title,
             )
         except Exception as exc:
-            logger.warning("deepseek_evaluation_failed session_id=%s material_id=%s error=%s", session_id, material_id, type(exc).__name__)
+            logger.warning(
+                "deepseek_evaluation_failed session_id=%s material_id=%s error=%s",
+                session_id, material_id, type(exc).__name__,
+            )
             raise HTTPException(502, "AI 评分暂时不可用，请重试。") from exc
         finally:
-            logger.info("deepseek_evaluation_finished session_id=%s elapsed_ms=%d", session_id, int((time.monotonic() - started_at) * 1000))
+            logger.info(
+                "deepseek_evaluation_finished session_id=%s elapsed_ms=%d",
+                session_id, int((time.monotonic() - started_at) * 1000),
+            )
         result = _normalize_evaluation_result(result, questions)
         result["evaluator"] = "ai"
     else:
@@ -1482,7 +1934,76 @@ async def evaluate_session(
         req.retelling,
         result,
     )
-    return _public_session(completed)
+    public_completed = _public_session(completed)
+    review_link = _finalize_review_link(
+        review_link,
+        public_completed.get("completed_at") or datetime.now(UTC).isoformat(),
+    )
+    public_completed["rubric_fingerprint"] = material_rubric_fingerprint(material)
+    cloud_saved = False
+    retry_token = None
+    if user_id is not None:
+        if review_link is not None:
+            public_completed["review"] = review_link
+        persona_name = next(
+            persona["name"] for persona in PERSONAS if persona["id"] == session["persona_id"]
+        )
+        result_payload = public_completed.get("result") or {}
+        record = {
+            "session_id": session_id,
+            "user_id": user_id,
+            "material_id": material_id,
+            "material_title": material_title,
+            "persona_name": persona_name,
+            "completed_at": public_completed.get("completed_at") or datetime.now(UTC).isoformat(),
+            "mastery": int(result_payload.get("mastery", 0)),
+            "headline": str(result_payload.get("headline", "本次学习已完成"))[:500],
+            "misconception_tags": [
+                str(tag)[:100] for tag in result_payload.get("misconception_tags", [])[:50]
+            ],
+            "retelling": req.retelling,
+            "answers": answers,
+            "session_data": public_completed,
+            "server_verified_at": datetime.now(UTC).isoformat(),
+            "saved_at": datetime.now(UTC).isoformat(),
+        }
+        if _supa_ok():
+            try:
+                _supa_up_study_record(record)
+            except Exception as exc:
+                logger.warning("archive_save_failed error=%s", type(exc).__name__)
+                retry_token = _sign_archive_retry(record)
+            else:
+                cloud_saved = True
+        else:
+            retry_token = _sign_archive_retry(record)
+    public_completed["cloud_saved"] = cloud_saved
+    if retry_token is not None:
+        public_completed["cloud_retry_token"] = retry_token
+    return public_completed
+
+
+
+@app.post("/api/archive/retry")
+def retry_archive_save(
+    req: ArchiveRetryRequest,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+):
+    user_id = _auth_user(authorization, required=True)
+    assert user_id is not None
+    if req.expected_user_id != user_id:
+        raise HTTPException(409, "登录账号状态不一致，未执行云端恢复。")
+    if not _supa_ok():
+        raise HTTPException(503, "云端档案暂时不可用，请稍后重试。")
+    record = _verify_archive_retry(req.retry_token)
+    if record.get("user_id") != user_id:
+        raise HTTPException(403, "这条恢复记录不属于当前账号。")
+    try:
+        _supa_up_study_record(record)
+    except Exception as exc:
+        logger.warning("archive_retry_failed error=%s", type(exc).__name__)
+        raise HTTPException(503, "云端档案仍不可用，本地副本会继续保留。") from exc
+    return {"cloud_saved": True, "session_id": record["session_id"]}
 
 
 # NOTE: /api/archive intentionally not implemented here.
@@ -1490,3 +2011,27 @@ async def evaluate_session(
 # If we returned an empty array from this in-memory store, it would shadow the
 # real Supabase archive, so the frontend fallback never triggers.  Returning 404
 # lets the frontend's withDemo catch the error and fall back to Supabase/local.
+
+register_transfer_routes(
+    app,
+    supa_url=_supa_url,
+    service_headers=_service_headers,
+    supa_ok=_supa_ok,
+    supa_get=_supa_get,
+    supa_rpc=_supa_rpc,
+    auth_user=_auth_user,
+    get_material_for_user=_get_material_for_user,
+    get_chunks=store.get_chunks,
+    require_ai_quota=_require_ai_quota,
+    up_study_record=_supa_up_study_record,
+    sign_archive_retry=_sign_archive_retry,
+)
+
+register_diagnostic_routes(
+    app,
+    supa_ok=_supa_ok,
+    supa_get=_supa_get,
+    supa_rpc=_supa_rpc,
+    auth_user=_auth_user,
+    get_material_for_user=_get_material_for_user,
+)

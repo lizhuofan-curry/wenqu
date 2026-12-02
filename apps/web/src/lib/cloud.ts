@@ -1,8 +1,5 @@
-import type { ArchiveItem } from "./types";
-import {
-  type LocalProfile,
-  type LocalStudyRecord,
-} from "./storage";
+import type { ArchiveItem, EvaluationResult, ReviewLink, TransferLink } from "./types";
+import type { LocalProfile } from "./storage";
 
 type SupabaseClient = import("@supabase/supabase-js").SupabaseClient;
 type AuthSession = import("@supabase/supabase-js").Session;
@@ -52,6 +49,14 @@ type CloudStudyRow = {
   headline: string;
   misconception_tags: string[];
   retelling: string;
+  answers: Array<{ question_id: string; response: string }>;
+  server_verified_at?: string | null;
+  session_data?: {
+    review?: ReviewLink;
+    transfer?: TransferLink;
+    result?: EvaluationResult | null;
+    rubric_fingerprint?: string;
+  };
 };
 
 function friendlyAuthError(message: string) {
@@ -175,39 +180,6 @@ export async function logoutCloudAccount() {
   if (error) throw new Error(error.message);
 }
 
-function toCloudRecord(record: LocalStudyRecord, userId: string) {
-  return {
-    session_id: record.session.id,
-    user_id: userId,
-    material_id: record.archive.material_id,
-    material_title: record.archive.material_title,
-    persona_name: record.archive.persona_name,
-    completed_at: record.archive.completed_at,
-    mastery: record.archive.mastery,
-    headline: record.archive.headline,
-    misconception_tags: record.archive.misconception_tags,
-    retelling: record.retelling,
-    answers: record.answers,
-    session_data: record.session,
-    saved_at: record.savedAt,
-  };
-}
-
-export async function saveRecordToCloud(
-  record: LocalStudyRecord,
-  expectedUserId?: string | null,
-) {
-  const client = await getClient();
-  if (!client) return false;
-  const userId = await currentUserId();
-  if (!userId) return false;
-  if (expectedUserId !== undefined && userId !== expectedUserId) return false;
-  const { error } = await client
-    .from("study_records")
-    .upsert(toCloudRecord(record, userId), { onConflict: "session_id,user_id" });
-  if (error) throw new Error(`云端记录保存失败：${error.message}`);
-  return true;
-}
 
 export async function loadCloudArchive(): Promise<ArchiveItem[] | null> {
   const client = await getClient();
@@ -217,12 +189,26 @@ export async function loadCloudArchive(): Promise<ArchiveItem[] | null> {
   const { data, error } = await client
     .from("study_records")
     .select(
-      "session_id, material_id, material_title, persona_name, completed_at, mastery, headline, misconception_tags, retelling",
+      "session_id, material_id, material_title, persona_name, completed_at, mastery, headline, misconception_tags, retelling, answers, session_data, server_verified_at",
     )
     .order("completed_at", { ascending: false });
   if (error) throw new Error(`云端档案加载失败：${error.message}`);
   return ((data || []) as CloudStudyRow[]).map((row) => ({
-    ...row,
+    session_id: row.session_id,
+    material_id: row.material_id,
+    material_title: row.material_title,
+    persona_name: row.persona_name,
+    completed_at: row.completed_at,
+    mastery: row.mastery,
+    headline: row.headline,
+    retelling: row.retelling,
+    answers: row.answers || [],
+    review: row.session_data?.review,
+    transfer: row.session_data?.transfer,
+    transfer_eligible: Boolean(row.server_verified_at),
     misconception_tags: row.misconception_tags || [],
+    server_verified: Boolean(row.server_verified_at),
+    rubric_fingerprint: row.session_data?.rubric_fingerprint,
+    result: row.session_data?.result,
   }));
 }

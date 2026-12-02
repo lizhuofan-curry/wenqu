@@ -1,8 +1,12 @@
 import type {
+  DiagnosticAttempt,
+  DiagnosticAnswer,
   Material,
   MaterialSummary,
   Persona,
   Session,
+  TransferAttemptResult,
+  TransferTask,
 } from "./types";
 import {
   createDemoSession,
@@ -217,8 +221,71 @@ export const api = {
               sections: [],
             },
     ),
+  prepareDiagnostic: (
+    materialId: string,
+    expectedUserId: string,
+    clientRequestId: string,
+  ) =>
+    request<DiagnosticAttempt>("/diagnostics/prepare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        material_id: materialId,
+        expected_user_id: expectedUserId,
+        client_request_id: clientRequestId,
+      }),
+    }),
+  diagnostic: (id: string) =>
+    request<DiagnosticAttempt>(`/diagnostics/${encodeURIComponent(id)}`),
+  evaluateDiagnostic: (
+    id: string,
+    expectedUserId: string,
+    answers: DiagnosticAnswer[],
+  ) =>
+    request<DiagnosticAttempt>(`/diagnostics/${encodeURIComponent(id)}/evaluate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expected_user_id: expectedUserId, answers }),
+    }),
   archive: async () =>
     (await loadCloudArchive()) ?? loadLocalArchive(),
+  retryArchive: (retryToken: string, expectedUserId: string) =>
+    request<{ cloud_saved: true; session_id: string }>("/archive/retry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        retry_token: retryToken,
+        expected_user_id: expectedUserId,
+      }),
+    }),
+  prepareTransfer: (sourceSessionId: string, expectedUserId: string) =>
+    request<TransferTask>("/transfer-tasks/prepare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source_session_id: sourceSessionId,
+        expected_user_id: expectedUserId,
+      }),
+    }),
+  evaluateTransfer: (
+    taskId: string,
+    sourceSessionId: string,
+    answer: string,
+    expectedUserId: string,
+  ) =>
+    request<TransferAttemptResult>(
+      `/transfer-tasks/${encodeURIComponent(taskId)}/evaluate`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_session_id: sourceSessionId,
+          answer,
+          expected_user_id: expectedUserId,
+        }),
+      },
+      UPLOAD_TIMEOUT_MS,
+    ),
   createSession: async (materialId: string, personaId: string, questions?: Array<{ id: string; prompt: string }>) => {
     const fallback = () => {
       latestDemoSession = createDemoSession(personaId);
@@ -250,6 +317,8 @@ export const api = {
     materialId: string,
     personaId: string,
     questions: Array<{ id: string; prompt: string }>,
+    expectedUserId: string | null,
+    review?: { source_session_id: string; interval_days: 1 | 3 | 7 } | null,
   ) => {
     const fallback = async () => {
       const completed = scoreLocal(answers, retelling);
@@ -260,7 +329,16 @@ export const api = {
       const completed = await request<Session>(`/sessions/${sessionId}/evaluate`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ answers, retelling, material_id: materialId, persona_id: personaId, questions }),
+          body: JSON.stringify({
+            answers,
+            retelling,
+            material_id: materialId,
+            persona_id: personaId,
+            questions,
+            expected_user_id: expectedUserId,
+            review_source_session_id: review?.source_session_id,
+            review_interval_days: review?.interval_days,
+          }),
       });
       degraded = false;
       return completed;
