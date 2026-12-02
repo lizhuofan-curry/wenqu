@@ -1,5 +1,23 @@
 # 问渠｜当前项目进展
 
+## 2026-12-03｜依赖 PR 合并与冲突收口
+
+- 最近完成：按项目所有者明确授权，PR [#20](https://github.com/lizhuofan-curry/wenqu/pull/20)、[#51](https://github.com/lizhuofan-curry/wenqu/pull/51)、[#54](https://github.com/lizhuofan-curry/wenqu/pull/54) 已普通合并；各 PR 原 head 的 Web/API CI 均通过。
+- 当前阶段：在原 PR #53 分支合入最新 main，保留 Supabase、React、类型包升级，以及主线已更新的 Vite 7.3.7、concurrently 9.2.5、shell-quote 1.12.0、Rollup 4.65.0、PostCSS 8.5.31；不回退已合并依赖。
+- 验证：两份 package.json 三方合并通过；锁文件结构、清单一致性和保留版本逐项核对。组合版本完整构建与审计待新 head 的 GitHub CI，不能复用旧提交通过状态。
+- 当前最高优先级：等待组合版本 CI，通过后完成 PR #53 与历史文档 PR #25 的普通合并；原有真实手机双链路与学习者验证继续待完成。
+- 本轮未执行生产部署或数据库迁移；仓库合并不代表线上已更新。
+
+## 2026-11-21｜PR #54 依赖审计修复
+
+- 本轮阶段：已定位并修复旧依赖锁定导致的前端审计失败，继续在原 PR 分支验证；未合并、未部署，原有生产及真实用户验证待办保留。
+- 范围：根 `package.json` 将 concurrently 的最低兼容版本提高到 9.2.5，`pnpm-lock.yaml` 仅更新 concurrently 9.2.4 → 9.2.5 和 shell-quote 1.9.0 → 1.12.0；保留本 PR 的 Vite 7.3.7 更新及其他解析结果。
+- 依据：失败运行 [40253455508](https://github.com/lizhuofan-curry/wenqu/actions/runs/40253455508) 在 `pnpm audit --audit-level high` 检出 [GHSA-pqg4-j6r4-53mv](https://github.com/advisories/GHSA-pqg4-j6r4-53mv)，依赖路径为 concurrently → shell-quote。
+- 已核对：依赖清单/锁文件一致，更新包的完整性与快照复用本仓库 PR #53 已通过 CI 的记录，其余锁定数据未改变；没有删除审计或降低失败阈值。
+- 验证边界：本机完整源码下载受网络限制，不能声称本机完整构建通过；最新提交的依赖审计、TypeScript、生产构建和 API 检查以 [PR #54 的当前 CI](https://github.com/lizhuofan-curry/wenqu/pull/54/checks) 为准，具体回执写入该 PR 描述。
+- 本轮最高优先级：跟进当前提交 CI 并修复真实失败；通过后继续原有生产监控/真实用户验证，不自动部署或合并。
+
+
 > 本文档是项目的实时进度基线。每次完成实际工作后，由 Codex 自动更新；版本里程碑另存于 `docs/progress/v.x.md`。
 
 ## 2026-08-31｜全项目安全审计与自动修复
