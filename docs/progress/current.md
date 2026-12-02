@@ -1,21 +1,13 @@
 # 问渠｜当前项目进展
 
-## 2026-12-03｜依赖 PR 合并与冲突收口
+## 2026-12-03｜依赖更新与历史合并记录收口
 
-- 最近完成：按项目所有者明确授权，PR [#20](https://github.com/lizhuofan-curry/wenqu/pull/20)、[#51](https://github.com/lizhuofan-curry/wenqu/pull/51)、[#54](https://github.com/lizhuofan-curry/wenqu/pull/54) 已普通合并；各 PR 原 head 的 Web/API CI 均通过。
-- 当前阶段：在原 PR #53 分支合入最新 main，保留 Supabase、React、类型包升级，以及主线已更新的 Vite 7.3.7、concurrently 9.2.5、shell-quote 1.12.0、Rollup 4.65.0、PostCSS 8.5.31；不回退已合并依赖。
-- 验证：两份 package.json 三方合并通过；锁文件结构、清单一致性和保留版本逐项核对。组合版本完整构建与审计待新 head 的 GitHub CI，不能复用旧提交通过状态。
-- 当前最高优先级：等待组合版本 CI，通过后完成 PR #53 与历史文档 PR #25 的普通合并；原有真实手机双链路与学习者验证继续待完成。
-- 本轮未执行生产部署或数据库迁移；仓库合并不代表线上已更新。
-
-## 2026-11-21｜PR #54 依赖审计修复
-
-- 本轮阶段：已定位并修复旧依赖锁定导致的前端审计失败，继续在原 PR 分支验证；未合并、未部署，原有生产及真实用户验证待办保留。
-- 范围：根 `package.json` 将 concurrently 的最低兼容版本提高到 9.2.5，`pnpm-lock.yaml` 仅更新 concurrently 9.2.4 → 9.2.5 和 shell-quote 1.9.0 → 1.12.0；保留本 PR 的 Vite 7.3.7 更新及其他解析结果。
-- 依据：失败运行 [40253455508](https://github.com/lizhuofan-curry/wenqu/actions/runs/40253455508) 在 `pnpm audit --audit-level high` 检出 [GHSA-pqg4-j6r4-53mv](https://github.com/advisories/GHSA-pqg4-j6r4-53mv)，依赖路径为 concurrently → shell-quote。
-- 已核对：依赖清单/锁文件一致，更新包的完整性与快照复用本仓库 PR #53 已通过 CI 的记录，其余锁定数据未改变；没有删除审计或降低失败阈值。
-- 验证边界：本机完整源码下载受网络限制，不能声称本机完整构建通过；最新提交的依赖审计、TypeScript、生产构建和 API 检查以 [PR #54 的当前 CI](https://github.com/lizhuofan-curry/wenqu/pull/54/checks) 为准，具体回执写入该 PR 描述。
-- 本轮最高优先级：跟进当前提交 CI 并修复真实失败；通过后继续原有生产监控/真实用户验证，不自动部署或合并。
+- 最近完成：按项目所有者明确授权，PR [#20](https://github.com/lizhuofan-curry/wenqu/pull/20)、[#51](https://github.com/lizhuofan-curry/wenqu/pull/51)、[#54](https://github.com/lizhuofan-curry/wenqu/pull/54)、[#53](https://github.com/lizhuofan-curry/wenqu/pull/53) 已普通合并；原始 PR head 的 Web/API CI 均通过。#53 冲突收口提交未自动启动 PR 检查，组合版本验收以合并后主线 CI 为准，不把旧 CI 当作新提交通过。
+- 保留版本：Supabase 2.117.3、React/类型包 19.3.0、Vite 7.3.7、concurrently 9.2.5、shell-quote 1.12.0、Rollup 4.65.0、PostCSS 8.5.31；保留主线所有后续功能和安全修复。
+- 历史记录：PR #25 的 current.md 三方合并无冲突，补回 PR #24 的合并事实；lessons-learned.md 只将独有的历史收尾段追加到最新主线，完整保留后续复盘。此记录通过原 PR #25 收口，远端合并状态及精确提交以 GitHub 为准。
+- 验证：两份 package.json 三方合并通过；锁文件语义、清单/importers 一致性、主线版本保留与冲突标记检查通过。远端完整构建、依赖审计和 API 测试按当前 main 的实际 CI 回执分别核对。
+- 当前阶段：仓库合并收口，生产版本仍以最后一次实际部署为准；本轮未执行生产部署或数据库迁移。
+- 当前最高优先级：补齐真实手机 Wi-Fi/蜂窝双链路及真实学习者完整闭环证据，继续监控生产错误；没有现场证据前不标记这些事项完成。
 
 
 > 本文档是项目的实时进度基线。每次完成实际工作后，由 Codex 自动更新；版本里程碑另存于 `docs/progress/v.x.md`。
@@ -354,6 +346,7 @@
 - 生产匿名材料列表只显示内置材料，匿名访问私有材料详情返回 401；匿名内置材料会话已用规则评分完成。
 - 生产真实临时账号 A/B 隔离再次通过，测试材料与两个临时账号均已清理。
 - 发布后 30 分钟范围内的 error 扫描和 HTTP 5xx 扫描均未发现日志。
+- PR #24 已于 2026-08-24 合并到 `main`，merge commit 为 `82edc3d`。
 
 ### 当前阶段
 
@@ -361,7 +354,7 @@
 
 ### 当前最高优先级
 
-等待 PR #24 最新提交完成 CI 后合并到 `main`；随后进入持续监控与真实用户验证，继续区分部署健康、错误日志和实际学习闭环证据。
+持续监控生产 error 与 HTTP 5xx，并邀请首位真实学习者完成“上传材料 → 阅读 → 作答 → 评分 → 查看档案”的完整学习闭环，继续区分部署健康、错误日志和真实学习效果证据。
 
 ## 2026-08-21｜README 功能截图区补齐 ✅
 
@@ -695,7 +688,7 @@
 
 ## 当前阶段
 
-**阶段：生产安全版本已上线并完成健康、响应头、匿名权限、规则评分与真实 A/B 隔离验收；等待 PR #24 完成 CI 后合并 `main`，随后进入监控与真实用户验证。**
+**阶段：生产安全版本已上线且代码已合并 `main`，健康、响应头、匿名权限、规则评分与真实 A/B 隔离均已通过；现进入持续监控与真实用户验证。**
 
 ```text
 [x] 产品架构与产品设计
